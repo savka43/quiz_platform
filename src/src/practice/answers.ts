@@ -1,12 +1,17 @@
 import type { QuestionType } from '../editor/document'
 
-export type Attempt = { id: number; test_id: number | null; test_title: string; started_at: string; finished_at: string | null; score: number | null }
+export type PracticeMode = 'all' | 'random40'
+export type Attempt = { id: number; test_id: number | null; test_title: string; started_at: string; finished_at: string | null; score: number | null; mode?: PracticeMode }
 export type PracticeQuestion = {
   attempt_question_id: number; question_id: number | null; text: string; question_type: QuestionType;
   options: { id: number; text: string }[]; blanks: { prompt: string; choices: string[] }[];
 }
 export type Answer = { selected_option_ids: number[]; user_answer: string; blank_answers: string[] }
-export type SavedAnswer = Answer & { attempt_question_id: number }
+export type SavedAnswer = Answer & {
+  attempt_question_id: number;
+  is_correct: boolean | null;
+  key?: { correct_answer: string; correct_options: PracticeQuestion['options']; correct_blanks: { prompt: string; correct_answer: string }[] };
+}
 export type Result = { title: string; total: number; correct: number; incorrect: number; score: number }
 export function emptyAnswer(question: PracticeQuestion): Answer {
   return { selected_option_ids: [], user_answer: '', blank_answers: question.blanks.map(() => '') }

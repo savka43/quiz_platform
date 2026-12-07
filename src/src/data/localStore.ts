@@ -1,5 +1,7 @@
 import { validate } from '../editor/document'
 import type { QuestionType, TestDocument } from '../editor/document'
+import { sameAnswer } from '../practice/answers'
+import type { PracticeMode } from '../practice/answers'
 
 const STORAGE_KEY = 'quiz.local.v1'
 type LocalOption = { id: number; text: string; is_correct: boolean }
@@ -7,7 +9,7 @@ type LocalQuestion = { id: number; text: string; question_type: QuestionType; op
 type LocalTest = { id: number; title: string; description: string; created_at: string; updated_at: string; user_id: number; source: string; questions: LocalQuestion[] }
 type Snapshot = { attempt_question_id: number; question_id: number | null; position: number; text: string; question_type: QuestionType; options: LocalOption[]; blanks: LocalQuestion['blanks']; correct_answer: string; explanation: string }
 type LocalAnswer = { id: number; attempt_id: number; question_id: number | null; attempt_question_id: number; selected_option_ids: number[]; user_answer: string; blank_answers: string[]; is_correct: boolean | null }
-type LocalAttempt = { id: number; user_id: number; test_id: number | null; test_title: string; started_at: string; finished_at: string | null; score: number | null; snapshots: Snapshot[]; answers: LocalAnswer[] }
+type LocalAttempt = { id: number; user_id: number; test_id: number | null; test_title: string; started_at: string; finished_at: string | null; score: number | null; mode?: PracticeMode; snapshots: Snapshot[]; answers: LocalAnswer[] }
 type Database = { schema: 1; counters: { test: number; question: number; option: number; attempt: number; snapshot: number; answer: number }; tests: LocalTest[]; attempts: LocalAttempt[]; favorites: number[] }
 
 function emptyDatabase(): Database {
@@ -38,10 +40,12 @@ function response(body: unknown, status = 200) {
   return new Response(status === 204 ? null : JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } })
 }
 function failure(message: string, status = 400) { return response({ detail: message }, status) }
-function attemptRead(a: LocalAttempt) { return { id: a.id, user_id: 0, test_id: a.test_id, test_title: a.test_title, started_at: a.started_at, finished_at: a.finished_at, score: a.score } }
+function attemptRead(a: LocalAttempt) { return { id: a.id, user_id: 0, test_id: a.test_id, test_title: a.test_title, started_at: a.started_at, finished_at: a.finished_at, score: a.score, mode: a.mode } }
 function optionRead(o: LocalOption) { return { id: o.id, text: o.text } }
 function snapshotRead(q: Snapshot) { return { attempt_question_id: q.attempt_question_id, question_id: q.question_id, position: q.position, text: q.text, question_type: q.question_type, options: q.options.map(optionRead), blanks: q.blanks.map(b => ({ prompt: b.prompt, choices: b.choices })) } }
-function answerRead(a: LocalAnswer, finished: boolean) { return { id: a.id, attempt_id: a.attempt_id, question_id: a.question_id, attempt_question_id: a.attempt_question_id, selected_option_ids: a.selected_option_ids, user_answer: a.user_answer, blank_answers: a.blank_answers, is_correct: finished ? a.is_correct : null } }
+function answerKey(q: Snapshot) {
+  return { correct_answer: q.correct_answer, correct_options: q.options.filter(o => o.is_correct).map(optionRead), correct_blanks: q.blanks }
+}
 function normalize(s: string) { return s.normalize('NFKC').trim().replace(/\s+/g, ' ').toLocaleLowerCase() }
 function htmlText(element: Element | null | undefined) {
   if (!element) return ''
@@ -67,10 +71,21 @@ function checkAnswer(q: Snapshot, answer: Pick<LocalAnswer, 'selected_option_ids
   if (q.question_type === 'matching' && answer.blank_answers.some((v, i) => !q.blanks[i].choices.includes(v))) throw new Error('Выбери вариант для каждой строки.')
   return answer.blank_answers.every((v, i) => normalize(v) === normalize(q.blanks[i].correct_answer))
 }
-function createAttempt(db: Database, title: string, testId: number | null, questions: LocalQuestion[]) {
+function randomQuestions(questions: LocalQuestion[]) {
+  const shuffled = [...questions]
+  for (let i = shuffled.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1))
+    const question = shuffled[i]
+    shuffled[i] = shuffled[j]
+    shuffled[j] = question
+  }
+  return shuffled.slice(0, 40)
+}
+
+function createAttempt(db: Database, title: string, testId: number | null, questions: LocalQuestion[], mode?: PracticeMode) {
   const id = next(db, 'attempt')
   const snapshots = questions.map((q, position) => ({ attempt_question_id: next(db, 'snapshot'), question_id: q.id, position, text: q.text, question_type: q.question_type, options: q.options.map(o => ({ ...o })), blanks: structuredClone(q.blanks), correct_answer: q.correct_answer, explanation: q.explanation }))
-  const attempt: LocalAttempt = { id, user_id: 0, test_id: testId, test_title: title, started_at: new Date().toISOString(), finished_at: null, score: null, snapshots, answers: [] }
+  const attempt: LocalAttempt = { id, user_id: 0, test_id: testId, test_title: title, started_at: new Date().toISOString(), finished_at: null, score: null, mode, snapshots, answers: [] }
   db.attempts.push(attempt)
   return attempt
 }
@@ -82,7 +97,7 @@ function mistakesFor(a: LocalAttempt) {
   return a.snapshots.flatMap(q => {
     const answer = a.answers.find(row => row.attempt_question_id === q.attempt_question_id)
     if (answer?.is_correct) return []
-    return [{ ...snapshotRead(q), selected_answer: answer ? answerRead(answer, true) : null, correct_answer: q.correct_answer, correct_options: q.options.filter(o => o.is_correct).map(optionRead), correct_blanks: q.blanks, explanation: q.explanation }]
+    return [{ ...snapshotRead(q), selected_answer: answer ?? null, ...answerKey(q), explanation: q.explanation }]
   })
 }
 function parseBody(init: RequestInit) {
@@ -361,7 +376,12 @@ export async function localApiFetch(path: string, init: RequestInit = {}): Promi
     if (testAttempt && method === 'POST') {
       const test = db.tests.find(t => t.id === Number(testAttempt[1])); if (!test) return failure('Test not found', 404)
       if (!test.questions.length) return failure('Cannot start an empty test', 422)
-      const attempt = createAttempt(db, test.title, test.id, test.questions); save(db); return response(attemptRead(attempt), 201)
+      const mode = url.searchParams.get('mode')
+      if (mode !== null && mode !== 'all' && mode !== 'random40') return failure('Неизвестный режим прохождения.', 422)
+      const questions = mode === 'random40' ? randomQuestions(test.questions) : test.questions
+      const attempt = createAttempt(db, test.title, test.id, questions, mode ?? undefined)
+      save(db)
+      return response(attemptRead(attempt), 201)
     }
     if (route === '/favorites/attempts' && method === 'POST') {
       const ids = parseBody(init).question_ids as number[]; if (!Array.isArray(ids) || !ids.length || ids.some((id, i) => ids.indexOf(id) !== i || !db.favorites.includes(id))) return failure('Choose only your favorite questions', 403)
@@ -383,15 +403,25 @@ export async function localApiFetch(path: string, init: RequestInit = {}): Promi
       const sub = attemptMatch[2]
       if (!sub && method === 'GET') return response(attemptRead(attempt))
       if (sub === 'questions' && method === 'GET') return response(attempt.snapshots.map(snapshotRead))
-      if (sub === 'answers' && method === 'GET') return response(attempt.answers.map(a => answerRead(a, !!attempt.finished_at)))
+      if (sub === 'answers' && method === 'GET') {
+        const questions = new Map(attempt.snapshots.map(q => [q.attempt_question_id, q]))
+        return response(attempt.answers.map(answer => {
+          const question = questions.get(answer.attempt_question_id)
+          return question && typeof answer.is_correct === 'boolean' ? { ...answer, key: answerKey(question) } : answer
+        }))
+      }
       if (sub === 'answers' && method === 'POST') {
         if (attempt.finished_at) return failure('Attempt is already finished', 409)
         const input = parseBody(init); const target = Number(input.attempt_question_id); const question = attempt.snapshots.find(q => q.attempt_question_id === target); if (!question) return failure('Question is not part of this attempt', 422)
         const answerInput = { selected_option_ids: (input.selected_option_ids as number[] | undefined) ?? [], user_answer: String(input.user_answer ?? ''), blank_answers: (input.blank_answers as string[] | undefined) ?? [] }
         let correct: boolean; try { correct = checkAnswer(question, answerInput) } catch (e) { return failure(e instanceof Error ? e.message : 'Invalid answer', 422) }
         let answer = attempt.answers.find(a => a.attempt_question_id === target)
+        if (answer && typeof answer.is_correct === 'boolean') {
+          if (!sameAnswer(question, answerInput, answer)) return failure('Ответ уже зафиксирован.', 409)
+          return response({ ...answer, key: answerKey(question) })
+        }
         if (!answer) { answer = { id: next(db, 'answer'), attempt_id: attempt.id, question_id: question.question_id, attempt_question_id: target, selected_option_ids: [], user_answer: '', blank_answers: [], is_correct: null }; attempt.answers.push(answer) }
-        Object.assign(answer, answerInput, { is_correct: correct }); save(db); return response(answerRead(answer, false))
+        Object.assign(answer, answerInput, { is_correct: correct }); save(db); return response({ ...answer, key: answerKey(question) })
       }
       if (sub === 'finish' && method === 'POST') {
         if (attempt.finished_at) return failure('Attempt is already finished', 409)
