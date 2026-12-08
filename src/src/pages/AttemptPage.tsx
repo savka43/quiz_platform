@@ -6,6 +6,8 @@ import { answerBody, answerError, emptyAnswer, sameAnswer } from '../practice/an
 import type { Answer, Attempt, PracticeQuestion, Result, SavedAnswer } from '../practice/answers'
 import NotFoundPage from './NotFoundPage'
 
+type PracticeAction = 'select' | 'save' | 'next' | 'finish'
+
 async function read<T>(path: string, signal?: AbortSignal): Promise<T> {
   const response = await apiFetch(path, { signal })
   if (!response.ok) throw new Error(response.status === 403 ? 'Нет доступа к этой попытке.' : response.status === 404 ? 'Попытка не найдена.' : 'Не удалось загрузить попытку. Попробуй ещё раз.')
@@ -28,7 +30,8 @@ function Practice({ attemptId }: { attemptId: string }) {
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [errorIndex, setErrorIndex] = useState(0)
-  const [busy, setBusy] = useState(false)
+  const [pending, setPending] = useState<PracticeAction | null>(null)
+  const busy = pending !== null
   const [retry, setRetry] = useState(0)
   const lock = useRef(false)
   const requested = Number(params.get('q') ?? '1')
@@ -88,11 +91,12 @@ function Practice({ attemptId }: { attemptId: string }) {
     setAnswers(prev => ({ ...prev, [id]: answer }))
   }
 
-  async function saveQuestion(q: PracticeQuestion, answer: Answer) {
+  async function saveQuestion(q: PracticeQuestion, answer: Answer, checking = true) {
     const issue = answerError(q, answer)
     if (issue) throw new Error(issue)
     if (LOCAL_MODE ? checked(q, answer) : sameAnswer(q, answer, saved[q.attempt_question_id])) return
-    const response = await apiFetch(`/attempts/${attemptId}/answers`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(answerBody(q, answer)) })
+    const body = answerBody(q, answer)
+    const response = await apiFetch(`/attempts/${attemptId}/answers`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(checking ? body : { ...body, check: false }) })
     if (!response.ok) {
       if (response.status === 409) {
         const meta = await read<Attempt>(`/attempts/${attemptId}`)
@@ -111,11 +115,11 @@ function Practice({ attemptId }: { attemptId: string }) {
     rememberAnswer(await response.json())
   }
 
-  async function act(action: 'save' | 'next' | 'finish', target = index, draft?: Answer) {
+  async function act(action: PracticeAction, target = index, draft?: Answer) {
     const q = questions[target]
     if (lock.current || !q) return
     const answer = draft ?? answers[q.attempt_question_id] ?? emptyAnswer(q)
-    lock.current = true; setBusy(true); setError(''); setErrorIndex(target)
+    lock.current = true; setPending(action); setError(''); setErrorIndex(target)
     try {
       if (action === 'finish') {
         const missing = questions.findIndex(item => {
@@ -135,11 +139,11 @@ function Practice({ attemptId }: { attemptId: string }) {
         setAttempt(meta)
         setResult(await read<Result>(`/attempts/${attemptId}/result`))
       } else {
-        await saveQuestion(q, answer)
+        await saveQuestion(q, answer, action !== 'select')
         if (action === 'next') go(Math.min(target + 1, questions.length - 1))
       }
     } catch (e) { setError(e instanceof TypeError ? 'Нет соединения. Введённые ответы остались на странице — попробуй сохранить ещё раз.' : e instanceof Error ? e.message : 'Не удалось сохранить ответ.') }
-    finally { lock.current = false; setBusy(false) }
+    finally { lock.current = false; setPending(null) }
   }
 
   function renderQuestion(q: PracticeQuestion, position: number) {
@@ -149,9 +153,9 @@ function Practice({ attemptId }: { attemptId: string }) {
     const feedback = LOCAL_MODE && isChecked ? saved[id].is_correct : null
     const key = LOCAL_MODE && isChecked ? saved[id].key : undefined
     const questionError = errorIndex === position ? error : ''
-    const autoCheck = LOCAL_MODE && q.question_type === 'single_choice'
-    const singleSelected = autoCheck && answer.selected_option_ids.length > 0
-    const showCheckButton = !LOCAL_MODE || (!isChecked && (!autoCheck || singleSelected))
+    const singleChoice = LOCAL_MODE && q.question_type === 'single_choice'
+    const singleSelected = singleChoice && answer.selected_option_ids.length > 0
+    const showCheckButton = !LOCAL_MODE || !isChecked
     return <section className="practice-card" key={id} aria-labelledby={`practice-question-${id}`}>
       {showAll && <p className="practice-question-number">Вопрос {position + 1}</p>}
       <h2 id={`practice-question-${id}`} tabIndex={-1}>{q.text}</h2>
@@ -160,11 +164,11 @@ function Practice({ attemptId }: { attemptId: string }) {
         <AnswerFields question={q} answer={answer} lockSelection={LOCAL_MODE} onChange={value => {
           setAnswers(prev => ({ ...prev, [id]: value }))
           setError('')
-          if (autoCheck) void act('save', position, value)
+          if (singleChoice) void act('select', position, value)
         }} />
       </fieldset>
       <p className={`practice-save-state${feedback === null ? '' : feedback ? ' correct' : ' incorrect'}`} role="status">
-        {busy && errorIndex === position ? (LOCAL_MODE ? 'Проверяем…' : 'Сохраняем…')
+        {busy && errorIndex === position ? (LOCAL_MODE && pending !== 'select' ? 'Проверяем…' : 'Сохраняем…')
           : LOCAL_MODE ? (feedback === null ? '' : feedback ? 'Верно' : 'Неверно')
             : sameAnswer(q, answer, saved[id]) ? 'Ответ сохранён' : 'Ответ сохраняется по кнопке ниже'}
       </p>

@@ -1,6 +1,6 @@
 import { validate } from '../editor/document'
 import type { QuestionType, TestDocument } from '../editor/document'
-import { sameAnswer } from '../practice/answers'
+import { answerError, sameAnswer } from '../practice/answers'
 import type { PracticeMode } from '../practice/answers'
 
 const STORAGE_KEY = 'quiz.local.v1'
@@ -414,18 +414,29 @@ export async function localApiFetch(path: string, init: RequestInit = {}): Promi
         if (attempt.finished_at) return failure('Attempt is already finished', 409)
         const input = parseBody(init); const target = Number(input.attempt_question_id); const question = attempt.snapshots.find(q => q.attempt_question_id === target); if (!question) return failure('Question is not part of this attempt', 422)
         const answerInput = { selected_option_ids: (input.selected_option_ids as number[] | undefined) ?? [], user_answer: String(input.user_answer ?? ''), blank_answers: (input.blank_answers as string[] | undefined) ?? [] }
-        let correct: boolean; try { correct = checkAnswer(question, answerInput) } catch (e) { return failure(e instanceof Error ? e.message : 'Invalid answer', 422) }
+        const checking = input.check !== false
+        if (!checking && question.question_type !== 'single_choice') return failure('Для этого вопроса нужна проверка ответа.', 422)
+        let correct: boolean | null = null
+        if (checking) {
+          try { correct = checkAnswer(question, answerInput) } catch (e) { return failure(e instanceof Error ? e.message : 'Invalid answer', 422) }
+        } else {
+          const issue = answerError(question, answerInput)
+          if (issue) return failure(issue, 422)
+        }
         let answer = attempt.answers.find(a => a.attempt_question_id === target)
-        if (answer && typeof answer.is_correct === 'boolean') {
+        if (answer && (typeof answer.is_correct === 'boolean' || question.question_type === 'single_choice')) {
           if (!sameAnswer(question, answerInput, answer)) return failure('Ответ уже зафиксирован.', 409)
-          return response({ ...answer, key: answerKey(question) })
+          if (typeof answer.is_correct === 'boolean') return response({ ...answer, key: answerKey(question) })
+          if (!checking) return response(answer)
         }
         if (!answer) { answer = { id: next(db, 'answer'), attempt_id: attempt.id, question_id: question.question_id, attempt_question_id: target, selected_option_ids: [], user_answer: '', blank_answers: [], is_correct: null }; attempt.answers.push(answer) }
-        Object.assign(answer, answerInput, { is_correct: correct }); save(db); return response({ ...answer, key: answerKey(question) })
+        Object.assign(answer, answerInput, { is_correct: correct })
+        save(db)
+        return response(checking ? { ...answer, key: answerKey(question) } : answer)
       }
       if (sub === 'finish' && method === 'POST') {
         if (attempt.finished_at) return failure('Attempt is already finished', 409)
-        if (attempt.snapshots.some(q => !attempt.answers.some(a => a.attempt_question_id === q.attempt_question_id))) return failure('Answer every question before finishing', 409)
+        if (attempt.snapshots.some(q => !attempt.answers.some(a => a.attempt_question_id === q.attempt_question_id && typeof a.is_correct === 'boolean'))) return failure('Check every answer before finishing', 409)
         for (const answer of attempt.answers) { const q = attempt.snapshots.find(row => row.attempt_question_id === answer.attempt_question_id)!; answer.is_correct = checkAnswer(q, answer) }
         const correct = attempt.answers.filter(a => a.is_correct).length; attempt.score = Math.round(correct / attempt.snapshots.length * 10000) / 100; attempt.finished_at = new Date().toISOString(); save(db); return response(attemptRead(attempt))
       }
